@@ -1,0 +1,97 @@
+# AudioSwitch
+
+根据罗技 G733 耳机是否开机，自动在耳机和蓝牙音箱之间切换 Windows 默认播放设备。
+
+- 耳机开机 → 默认播放设备切到 G733
+- 耳机关机 → 默认播放设备切到蓝牙音箱
+
+仅支持 Windows。
+
+## 原理
+
+G733 的 USB 接收器插着时，Windows 里的 G733 播放设备一直显示可用，哪怕耳机是关机的，所以 Windows 无法自己回退到别的设备。
+
+本程序每秒通过接收器的 HID++ 通道（`usage page 0xFF43`）向耳机发一个查询：
+
+| 耳机状态 | 接收器返回 |
+|---|---|
+| 开机 | 正常数据 |
+| 关机 | 错误报文，错误码 `0x05` |
+
+连续两次读数一致才切换（防抖）。切换用 PowerShell 模块 `AudioDeviceCmdlets` 设置默认设备。
+
+不依赖 Logitech G HUB。
+
+> 「关机返回 `0x05`」是在 G733 + 对应接收器（VID `046D`，PID `0AB5`）上实测出来的，不是协议文档里查到的。换其他型号需要重新验证，见下面的「换设备时重新校准」。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `audio_switch.py` | 主程序，常驻后台 |
+| `query_g733.py` | 一次性查询耳机，打印原始回复，用来对比开机和关机 |
+| `probe_g733.py` | 每秒 ping 一次接收器，带提示音（调试用） |
+| `sniff_g733.py` | 监听接收器的所有 HID 报文（调试用） |
+| `requirements.txt` | Python 依赖 |
+
+## 安装
+
+1. 安装 Python 3，然后在项目目录里：
+
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+
+2. 安装 PowerShell 模块（装到当前用户，不需要管理员权限）：
+
+   ```powershell
+   Install-Module AudioDeviceCmdlets -Scope CurrentUser
+   ```
+
+3. 先让蓝牙音箱在这台电脑上配对连接，然后确认它在 Windows 声音设置里叫什么名字。把 `audio_switch.py` 里的 `SPEAKER_NAME` 改成这个名字（支持名字片段匹配）。
+
+   同一时间 Windows 只支持一个启用的蓝牙适配器，如果有多个，请只启用一个。
+
+4. 测试运行：
+
+   ```powershell
+   .\.venv\Scripts\python.exe audio_switch.py
+   ```
+
+   日志写在 `audio_switch.log`。开关耳机，看日志里有没有 `headset ON` / `headset OFF`，并确认默认设备确实跟着变了。
+
+## 开机自启
+
+注册一个登录时运行的计划任务（把路径换成实际位置，不需要管理员权限）：
+
+```powershell
+$dir = 'C:\path\to\AudioSwitch'
+$action  = New-ScheduledTaskAction -Execute "$dir\.venv\Scripts\pythonw.exe" -Argument 'audio_switch.py' -WorkingDirectory $dir
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'AudioSwitch' -Action $action -Trigger $trigger -Settings $settings -Force
+```
+
+停止并卸载：
+
+```powershell
+Unregister-ScheduledTask -TaskName AudioSwitch -Confirm:$false
+Stop-Process -Name pythonw -Force
+```
+
+## 换设备时重新校准
+
+如果换了耳机型号，或者更新固件后切换失效：
+
+1. 修改 `audio_switch.py` 顶部的 `VID`、`PID`、`USAGE_PAGE`。可以用 `hid.enumerate()` 列出接收器的所有 HID 接口。
+2. 耳机**开机**时运行 `query_g733.py`，记录回复。
+3. 耳机**关机**时再运行一次，对比。找到一个开机有正常回复、关机返回固定错误的功能号，设为 `PROBE_FEATURE`，并确认错误码（目前判断的是 `0x05`）。
+
+注意不要用根功能（`0x00`）：它由接收器自己应答，开机关机都有回复，区分不了。
+
+## 排查
+
+- **音箱断断续续**：2.4GHz 无线接收器（罗技 LIGHTSPEED 等）离蓝牙适配器太近会互相干扰。用 USB 延长线把接收器拉远，并尽量用 USB 2.0 口。
+- **日志里 `not found`**：说明没找到音箱，通常是音箱没连上或名字不匹配。
+- **日志里 `receiver error`**：耳机上线时接收器可能重置 HID 句柄，程序会自动重连，偶发是正常的。
