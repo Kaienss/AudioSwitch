@@ -1,0 +1,148 @@
+"""根据罗技 G733 耳机是否开机，自动在耳机和蓝牙音箱之间切换 Windows 默认播放设备。
+
+为什么需要这个程序：
+    G733 的 USB 接收器插着的时候，Windows 里的 "Speakers (Logitech G733...)" 设备一直显示可用，
+    哪怕耳机本身是关机的。所以 Windows 无法自己回退到别的设备。
+
+怎么判断耳机开没开：
+    通过接收器的 HID++（罗技私有协议）通道，每秒问耳机一个问题。
+      - 耳机开机：耳机会回答，我们收到正常数据。
+      - 耳机关机：接收器转发不了，自己回一个错误报文，错误码是 0x05。
+    （这个判据是实验对比开机/关机两种状态得出的。）
+"""
+import logging
+import subprocess
+import time
+from pathlib import Path
+
+import hid  # hidapi：直接读写 USB HID 设备
+
+# ---- 设备标识 --------------------------------------------------------------------------
+VID, PID = 0x046D, 0x0AB5  # 罗技 G733 接收器的 USB 厂商号 / 产品号
+USAGE_PAGE = 0xFF43  # 该接收器上的 HID++ 通道（G HUB 读电量、控灯光也走这里）
+
+# 用名字片段匹配 Windows 里的播放设备名，所以不用写死设备 ID
+HEADSET_NAME = "Logitech G733"
+SPEAKER_NAME = "Hd Soaiy"
+
+# ---- 参数 ------------------------------------------------------------------------------
+POLL_SECONDS = 1.0  # 多久问一次耳机
+CONFIRM_READS = 2  # 连续几次读数一致才算状态真的变了（防抖）
+PROBE_FEATURE = 0x04  # 向耳机的几号功能发请求；必须是耳机才有的功能，不能是接收器自己能答的根功能 0
+REPLY_TIMEOUT = 0.8  # 等回复的最长秒数
+
+# 日志写在脚本旁边，出问题时看这个文件
+LOG_FILE = Path(__file__).with_name("audio_switch.log")
+logging.basicConfig(
+    filename=LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s %(message)s",
+)
+log = logging.getLogger("audio_switch")
+
+
+def open_receiver():
+    """找到并打开接收器的 HID++ 通道。
+
+    一个 USB 设备在 Windows 里会拆成好几个 HID 接口，这里只要 usage_page 为 0xFF43 的那个。
+    找不到（比如接收器被拔掉）返回 None。
+    """
+    for d in hid.enumerate(VID, PID):
+        if d["usage_page"] == USAGE_PAGE:
+            h = hid.device()
+            h.open_path(d["path"])
+            h.set_nonblocking(True)  # read() 没数据时立即返回，不阻塞
+            return h
+    return None
+
+
+def headset_is_on(h):
+    """问耳机一次，返回 True（开机）/ False（关机）/ None（超时没收到回复，状态未知）。
+
+    报文格式（HID++ 长报文，共 20 字节）：
+        请求： 11  ff  <功能号>  <函数号<<4 | 序号>  <16 字节参数>
+                 │   └ 设备号：0xff，表示接收器后面接的那个设备
+                 └ 报文类型 0x11 = 长报文
+        正常回复： 11 ff <功能号> <函数号|序号> <数据...>
+        错误回复： 11 ff ff <功能号> <函数号|序号> <错误码> ...
+    本程序发的是"4 号功能的 0 号函数"，序号取 0xF，所以第 4 字节是 0x0F。
+    """
+    # 先清掉缓冲区里残留的旧报文（比如 G HUB 触发的通知），免得误当成我们这次的回复
+    while h.read(64):
+        pass
+
+    h.write(bytes([0x11, 0xFF, PROBE_FEATURE, 0x0F]) + bytes(16))
+
+    deadline = time.time() + REPLY_TIMEOUT
+    while time.time() < deadline:
+        d = h.read(64)
+        if d:
+            # 正常回复：耳机在线
+            if d[2] == PROBE_FEATURE and d[3] == 0x0F:
+                return True
+            # 错误回复：第 3 字节是 0xff，第 6 字节是错误码。0x05 = 耳机不在线
+            if d[2] == 0xFF and d[3] == PROBE_FEATURE and d[4] == 0x0F:
+                return d[5] != 0x05
+            # 其他报文（别的程序的通知等）直接忽略，继续等
+        time.sleep(0.01)
+    return None
+
+
+def set_default_playback(name_fragment):
+    """把名字里含 name_fragment 的播放设备设为默认。
+
+    Windows 没有简单的公开接口设默认设备，所以借用 AudioDeviceCmdlets 这个 PowerShell 模块。
+    Set-AudioDevice 会同时设置"默认设备"和"默认通信设备"。
+    设备不存在（例如音箱没连上）时只会输出 'not found'，不会报错也不会改任何东西。
+    """
+    script = (
+        "Import-Module AudioDeviceCmdlets; "
+        "$d = Get-AudioDevice -List | Where-Object { $_.Type -eq 'Playback' -and $_.Name -like '*%s*' } "
+        "| Select-Object -First 1; "
+        "if ($d) { Set-AudioDevice -ID $d.ID | Out-Null; 'set ' + $d.Name } else { 'not found' }"
+    ) % name_fragment
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,  # 不弹出黑窗口
+    )
+    log.info("switch to %r: %s %s", name_fragment, result.stdout.strip(), result.stderr.strip())
+
+
+def main():
+    log.info("started")
+    receiver = None
+    applied = None  # 上一次已经执行过切换的状态（True=耳机, False=音箱, None=还没切过）
+    candidate, streak = None, 0  # 防抖：最近一次读数及其连续出现的次数
+
+    while True:
+        # --- 1. 读状态 ---
+        try:
+            if receiver is None:
+                receiver = open_receiver()  # 首次启动，或上次出错后重连
+            state = headset_is_on(receiver) if receiver else None
+        except OSError as e:
+            # 耳机上线时接收器可能重置 HID 句柄，导致读写失败；丢掉句柄，下一轮重新打开
+            log.info("receiver error: %s", e)
+            receiver, state = None, None
+
+        # --- 2. 防抖：连续 CONFIRM_READS 次读数相同才认定 ---
+        if state is not None:  # None 表示没得到有效读数，直接忽略，不改变任何状态
+            streak = streak + 1 if state == candidate else 1
+            candidate = state
+
+            # --- 3. 状态确认且和上次不同，才真正切换 ---
+            # 程序刚启动时 applied 为 None，所以第一次读数也会触发一次切换，
+            # 保证启动后默认设备和耳机实际状态一致。
+            if streak >= CONFIRM_READS and state != applied:
+                log.info("headset %s", "ON" if state else "OFF")
+                set_default_playback(HEADSET_NAME if state else SPEAKER_NAME)
+                applied = state
+
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
