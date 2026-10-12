@@ -4,3 +4,4 @@ __pycache__/
 *_out*.txt
 mode.json
 *.tmp
+speaker.json

@@ -17,15 +17,20 @@ from pathlib import Path
 
 import hid  # hidapi：直接读写 USB HID 设备
 
-from mode_store import read_charge_use_headset, write_charge_use_headset
+from mode_store import (
+    DEFAULT_SPEAKER_NAME,
+    read_charge_use_headset,
+    read_speaker,
+    write_charge_use_headset,
+)
 
 # ---- 设备标识 --------------------------------------------------------------------------
 VID, PID = 0x046D, 0x0AB5  # 罗技 G733 接收器的 USB 厂商号 / 产品号
 USAGE_PAGE = 0xFF43  # 该接收器上的 HID++ 通道（G HUB 读电量、控灯光也走这里）
 
-# 用名字片段匹配 Windows 里的播放设备名，所以不用写死设备 ID
-HEADSET_NAME = "Logitech G733"
-SPEAKER_NAME = "Hd Soaiy"
+# 切换目标是 (类型, 值)：类型 "name" 用名字片段匹配，类型 "id" 用设备 ID 精确匹配。
+# 耳机固定按名字找；备用设备优先用托盘里选的（按 ID），没选过就用默认名字。
+HEADSET_TARGET = ("name", "Logitech G733")
 
 # ---- 参数 ------------------------------------------------------------------------------
 POLL_SECONDS = 1.0  # 多久问一次耳机
@@ -97,19 +102,31 @@ def headset_state(h):
     return None
 
 
-def set_default_playback(name_fragment):
-    """把名字里含 name_fragment 的播放设备设为默认。
+def speaker_target():
+    """备用设备：托盘里选过就按 ID 找，没选过就按默认名字找。"""
+    device_id, _ = read_speaker()
+    return ("id", device_id) if device_id else ("name", DEFAULT_SPEAKER_NAME)
+
+
+def set_default_playback(target):
+    """把 target 指定的播放设备设为默认。target 是 (类型, 值)，见 HEADSET_TARGET 的注释。
 
     Windows 没有简单的公开接口设默认设备，所以借用 AudioDeviceCmdlets 这个 PowerShell 模块。
     Set-AudioDevice 会同时设置"默认设备"和"默认通信设备"。
     设备不存在（例如音箱没连上）时只会输出 'not found'，不会报错也不会改任何东西。
     """
+    kind, value = target
+    value = value.replace("'", "''")  # PowerShell 单引号字符串里的单引号要写成两个
+    if kind == "id":
+        condition = "$_.ID -eq '%s'" % value
+    else:
+        condition = "$_.Name -like '*%s*'" % value
     script = (
         "Import-Module AudioDeviceCmdlets; "
-        "$d = Get-AudioDevice -List | Where-Object { $_.Type -eq 'Playback' -and $_.Name -like '*%s*' } "
+        "$d = Get-AudioDevice -List | Where-Object { $_.Type -eq 'Playback' -and %s } "
         "| Select-Object -First 1; "
         "if ($d) { Set-AudioDevice -ID $d.ID | Out-Null; 'set ' + $d.Name } else { 'not found' }"
-    ) % name_fragment
+    ) % condition
     result = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
@@ -117,13 +134,13 @@ def set_default_playback(name_fragment):
         timeout=30,
         creationflags=subprocess.CREATE_NO_WINDOW,  # 不弹出黑窗口
     )
-    log.info("switch to %r: %s %s", name_fragment, result.stdout.strip(), result.stderr.strip())
+    log.info("switch to %r: %s %s", target, result.stdout.strip(), result.stderr.strip())
 
 
 def main():
     log.info("started")
     receiver = None
-    applied = None  # 上一次已经执行过切换的目标（True=耳机, False=音箱, None=还没切过）
+    applied = None  # 上一次已经执行过切换的目标（见 HEADSET_TARGET 的 (类型, 值) 格式；None=还没切过）
     candidate, streak = None, 0  # 防抖：最近一次读数及其连续出现的次数
     override_used = False  # 开关是否已经在某次充电期间起过作用；拔线后据此自动关闭开关
 
@@ -156,14 +173,16 @@ def main():
             candidate = state
 
             # --- 3. 状态确认且目标和上次不同，才真正切换 ---
-            # 只有 USABLE 才用耳机；关机和充电都用音箱。
+            # 只有 USABLE 才用耳机；关机和充电都用备用设备。
+            # 比较的是"目标设备"而不是"耳机状态"，所以在备用设备状态下于托盘里换了备用设备，
+            # 也会立即切过去。
             # 程序刚启动时 applied 为 None，所以第一次读数也会触发一次切换，
             # 保证启动后默认设备和耳机实际状态一致。
-            use_headset = state == USABLE
-            if streak >= CONFIRM_READS and use_headset != applied:
-                log.info("headset %s", state)
-                set_default_playback(HEADSET_NAME if use_headset else SPEAKER_NAME)
-                applied = use_headset
+            target = HEADSET_TARGET if state == USABLE else speaker_target()
+            if streak >= CONFIRM_READS and target != applied:
+                log.info("headset %s -> %s", state, target)
+                set_default_playback(target)
+                applied = target
 
         time.sleep(POLL_SECONDS)
 
