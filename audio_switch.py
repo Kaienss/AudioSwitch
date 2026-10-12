@@ -28,8 +28,14 @@ SPEAKER_NAME = "Hd Soaiy"
 # ---- 参数 ------------------------------------------------------------------------------
 POLL_SECONDS = 1.0  # 多久问一次耳机
 CONFIRM_READS = 2  # 连续几次读数一致才算状态真的变了（防抖）
-PROBE_FEATURE = 0x04  # 向耳机的几号功能发请求；必须是耳机才有的功能，不能是接收器自己能答的根功能 0
+PROBE_FEATURE = 0x08  # 向耳机的几号功能发请求；必须是耳机才有的功能，不能是接收器自己能答的根功能 0
+# 8 号功能是电池电压测量：回复里第 5、6 字节是电压(mV)，第 7 字节是状态标志。
+# 实测标志：没插充电线 = 0x01，插着充电线 = 0x07，所以用 0x06 这两位判断"插着线"。
+CHARGE_FLAG_MASK = 0x06
 REPLY_TIMEOUT = 0.8  # 等回复的最长秒数
+
+# 耳机的三种状态。只有 USABLE（开机且没插线）才把声音切给耳机。
+OFF, CHARGING, USABLE = "off", "charging", "usable"
 
 # 日志写在脚本旁边，出问题时看这个文件
 LOG_FILE = Path(__file__).with_name("audio_switch.log")
@@ -56,8 +62,9 @@ def open_receiver():
     return None
 
 
-def headset_is_on(h):
-    """问耳机一次，返回 True（开机）/ False（关机）/ None（超时没收到回复，状态未知）。
+def headset_state(h):
+    """问耳机一次，返回 OFF（关机）/ CHARGING（开机但插着充电线）/ USABLE（开机没插线）/
+    None（超时没收到回复，状态未知）。
 
     报文格式（HID++ 长报文，共 20 字节）：
         请求： 11  ff  <功能号>  <函数号<<4 | 序号>  <16 字节参数>
@@ -77,12 +84,12 @@ def headset_is_on(h):
     while time.time() < deadline:
         d = h.read(64)
         if d:
-            # 正常回复：耳机在线
+            # 正常回复：耳机在线，再看状态标志判断有没有插充电线
             if d[2] == PROBE_FEATURE and d[3] == 0x0F:
-                return True
+                return CHARGING if d[6] & CHARGE_FLAG_MASK else USABLE
             # 错误回复：第 3 字节是 0xff，第 6 字节是错误码。0x05 = 耳机不在线
             if d[2] == 0xFF and d[3] == PROBE_FEATURE and d[4] == 0x0F:
-                return d[5] != 0x05
+                return OFF if d[5] == 0x05 else None
             # 其他报文（别的程序的通知等）直接忽略，继续等
         time.sleep(0.01)
     return None
@@ -114,7 +121,7 @@ def set_default_playback(name_fragment):
 def main():
     log.info("started")
     receiver = None
-    applied = None  # 上一次已经执行过切换的状态（True=耳机, False=音箱, None=还没切过）
+    applied = None  # 上一次已经执行过切换的目标（True=耳机, False=音箱, None=还没切过）
     candidate, streak = None, 0  # 防抖：最近一次读数及其连续出现的次数
 
     while True:
@@ -122,7 +129,7 @@ def main():
         try:
             if receiver is None:
                 receiver = open_receiver()  # 首次启动，或上次出错后重连
-            state = headset_is_on(receiver) if receiver else None
+            state = headset_state(receiver) if receiver else None
         except OSError as e:
             # 耳机上线时接收器可能重置 HID 句柄，导致读写失败；丢掉句柄，下一轮重新打开
             log.info("receiver error: %s", e)
@@ -133,13 +140,15 @@ def main():
             streak = streak + 1 if state == candidate else 1
             candidate = state
 
-            # --- 3. 状态确认且和上次不同，才真正切换 ---
+            # --- 3. 状态确认且目标和上次不同，才真正切换 ---
+            # 只有 USABLE 才用耳机；关机和充电都用音箱。
             # 程序刚启动时 applied 为 None，所以第一次读数也会触发一次切换，
             # 保证启动后默认设备和耳机实际状态一致。
-            if streak >= CONFIRM_READS and state != applied:
-                log.info("headset %s", "ON" if state else "OFF")
-                set_default_playback(HEADSET_NAME if state else SPEAKER_NAME)
-                applied = state
+            use_headset = state == USABLE
+            if streak >= CONFIRM_READS and use_headset != applied:
+                log.info("headset %s", state)
+                set_default_playback(HEADSET_NAME if use_headset else SPEAKER_NAME)
+                applied = use_headset
 
         time.sleep(POLL_SECONDS)
 
