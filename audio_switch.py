@@ -17,6 +17,8 @@ from pathlib import Path
 
 import hid  # hidapi：直接读写 USB HID 设备
 
+from mode_store import read_charge_use_headset, write_charge_use_headset
+
 # ---- 设备标识 --------------------------------------------------------------------------
 VID, PID = 0x046D, 0x0AB5  # 罗技 G733 接收器的 USB 厂商号 / 产品号
 USAGE_PAGE = 0xFF43  # 该接收器上的 HID++ 通道（G HUB 读电量、控灯光也走这里）
@@ -123,6 +125,7 @@ def main():
     receiver = None
     applied = None  # 上一次已经执行过切换的目标（True=耳机, False=音箱, None=还没切过）
     candidate, streak = None, 0  # 防抖：最近一次读数及其连续出现的次数
+    override_used = False  # 开关是否已经在某次充电期间起过作用；拔线后据此自动关闭开关
 
     while True:
         # --- 1. 读状态 ---
@@ -134,6 +137,18 @@ def main():
             # 耳机上线时接收器可能重置 HID 句柄，导致读写失败；丢掉句柄，下一轮重新打开
             log.info("receiver error: %s", e)
             receiver, state = None, None
+
+        # --- 1.5 手动开关 ---
+        # 开关打开时，"充电中"当作"可用"，充电期间继续用耳机。耳机关机不受影响。
+        # 拔线（读到 USABLE）后自动把开关关掉，下次插线又回到默认的切音箱。
+        # 只有开关在充电期间真的起过作用才会被关掉，所以可以在没插线时提前打开。
+        if state == CHARGING and read_charge_use_headset():
+            override_used = True
+            state = USABLE
+        elif state == USABLE and override_used:
+            write_charge_use_headset(False)
+            override_used = False
+            log.info("charger unplugged, manual override cleared")
 
         # --- 2. 防抖：连续 CONFIRM_READS 次读数相同才认定 ---
         if state is not None:  # None 表示没得到有效读数，直接忽略，不改变任何状态

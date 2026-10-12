@@ -35,10 +35,23 @@ G733 充电时不会自己关机，G HUB 里也没有这个设置，所以把「
 | 文件 | 作用 |
 |---|---|
 | `audio_switch.py` | 主程序，常驻后台 |
+| `tray.py` | 托盘图标，控制「充电时也用耳机」开关 |
+| `mode_store.py` | 两个程序共用的开关状态读写（`mode.json`） |
 | `query_g733.py` | 一次性查询耳机，打印原始回复，用来对比开机和关机 |
 | `probe_g733.py` | 每秒 ping 一次接收器，带提示音（调试用） |
 | `sniff_g733.py` | 监听接收器的所有 HID 报文（调试用） |
 | `requirements.txt` | Python 依赖 |
+
+## 手动开关
+
+默认插着充电线就切到音箱。如果想插着线继续用耳机，右键托盘图标，勾选「充电时也用耳机」：
+
+- 图标绿色 = 自动模式，橙色 = 充电时也用耳机。
+- 拔掉充电线后，开关会自动关闭，下次插线又回到默认。
+- 耳机关机时不受开关影响，一律切音箱。
+- 可以在没插线时提前勾选，插线时才起作用。
+
+开关状态存在 `mode.json`，后台程序每秒读一次，所以立即生效。
 
 ## 安装
 
@@ -65,6 +78,8 @@ G733 充电时不会自己关机，G HUB 里也没有这个设置，所以把「
    .\.venv\Scripts\python.exe audio_switch.py
    ```
 
+   托盘另开一个窗口运行：`.\.venv\Scripts\python.exe tray.py`。
+
    日志写在 `audio_switch.log`。开关耳机，看日志里有没有 `headset ON` / `headset OFF`，并确认默认设备确实跟着变了。
 
 ## 开机自启
@@ -79,10 +94,13 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName 'AudioSwitch' -Action $action -Trigger $trigger -Settings $settings -Force
 ```
 
+托盘也要单独注册一个登录任务，同样的写法，把 `audio_switch.py` 换成 `tray.py`，任务名用 `AudioSwitchTray`。
+
 停止并卸载：
 
 ```powershell
 Unregister-ScheduledTask -TaskName AudioSwitch -Confirm:$false
+Unregister-ScheduledTask -TaskName AudioSwitchTray -Confirm:$false
 Stop-Process -Name pythonw -Force
 ```
 
