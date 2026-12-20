@@ -11,6 +11,7 @@
     （这个判据是实验对比开机/关机两种状态得出的。）
 """
 import logging
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -134,7 +135,42 @@ def set_default_playback(target):
         timeout=30,
         creationflags=subprocess.CREATE_NO_WINDOW,  # 不弹出黑窗口
     )
-    log.info("switch to %r: %s %s", target, result.stdout.strip(), result.stderr.strip())
+    output = result.stdout.strip()
+    log.info("switch to %r: %s %s", target, output, result.stderr.strip())
+    return output
+
+
+def notify(title, message):
+    """弹一个 Windows 通知（toast）。失败只记日志，绝不能影响切换主循环。
+
+    标题和内容通过环境变量传给 PowerShell，避免设备名里的引号之类破坏脚本。
+    通知左上角显示的应用名来自 AppUserModelID。这里在当前用户的注册表里注册一个叫 AudioSwitch 的
+    （HKCU，不需要管理员权限，每次执行都是幂等的），否则会显示成 "Windows PowerShell"。
+    """
+    script = (
+        "$app = 'AudioSwitch'; "
+        "$key = 'HKCU:\\Software\\Classes\\AppUserModelId\\' + $app; "
+        "if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }; "
+        "New-ItemProperty $key -Name DisplayName -Value $app -PropertyType String -Force | Out-Null; "
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+        "ContentType = WindowsRuntime] | Out-Null; "
+        "$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02'); "
+        "$t = $x.GetElementsByTagName('text'); "
+        "$t.Item(0).AppendChild($x.CreateTextNode($env:AS_TITLE)) | Out-Null; "
+        "$t.Item(1).AppendChild($x.CreateTextNode($env:AS_MESSAGE)) | Out-Null; "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app)"
+        ".Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**os.environ, "AS_TITLE": title, "AS_MESSAGE": message},
+            capture_output=True,
+            timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        log.info("notify failed: %s", e)
 
 
 def main():
@@ -181,8 +217,13 @@ def main():
             target = HEADSET_TARGET if state == USABLE else speaker_target()
             if streak >= CONFIRM_READS and target != applied:
                 log.info("headset %s -> %s", state, target)
-                set_default_playback(target)
+                output = set_default_playback(target)
                 applied = target
+                if output.startswith("set "):
+                    reason = "耳机可用" if state == USABLE else "耳机不可用（%s）" % state
+                    notify("已切换播放设备", "%s\n%s" % (output[4:], reason))
+                else:
+                    notify("切换失败：找不到设备", "耳机状态：%s" % state)
 
         time.sleep(POLL_SECONDS)
 
